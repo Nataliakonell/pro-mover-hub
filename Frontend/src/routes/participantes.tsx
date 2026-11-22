@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate, Link } from "@tanstack/react-router";
-import { useState, useMemo, type FormEvent } from "react";
+import { useState, useMemo, useCallback, type FormEvent } from "react";
 import {
   Users,
   Search,
@@ -46,8 +46,10 @@ import {
 } from "@/lib/participants";
 import { useSettings } from "@/lib/settings";
 import { useDashboardEvents } from "@/lib/dashboard-data";
-
 import { useAuth } from "@/lib/auth";
+import { CadastrarParticipanteModal } from "@/components/cadastrar-participante-modal";
+import { NovoAtendimentoModal } from "@/components/novo-atendimento-modal";
+import { DebouncedSearchInput } from "@/components/debounced-search-input";
 
 export const Route = createFileRoute("/participantes")({
   head: () => ({
@@ -99,22 +101,9 @@ function ParticipantesPage() {
 
   // Diálogo de Cadastro de Novo Participante
   const [newParticipantOpen, setNewParticipantOpen] = useState(false);
-  const [formData, setFormData] = useState({
-    name: "",
-    birthDate: "",
-    cpf: "",
-    phone: "",
-  });
 
   // Diálogo para adicionar novo atendimento ao histórico do participante selecionado
   const [newAttendanceOpen, setNewAttendanceOpen] = useState(false);
-  const [attendanceForm, setAttendanceForm] = useState({
-    eventName: "",
-    type: "Triagem de Sinais Vitais",
-    responsible: "Equipe Conecta Saúde",
-    status: "Normal" as "Normal" | "Atenção" | "Alterado" | "Concluído",
-    summary: "",
-  });
 
   // Notificação toast
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -124,16 +113,15 @@ function ParticipantesPage() {
     window.setTimeout(() => setToastMessage(null), 4000);
   };
 
-  // Cálculo de idade em tempo real para o formulário de cadastro
-  const calculatedAge = calculateAge(formData.birthDate);
-
   // Filtro de participantes
   const filteredParticipants = useMemo(() => {
+    const term = searchTerm.trim().toLowerCase();
     return participants.filter((p) => {
       const matchSearch =
-        p.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        p.cpf.includes(searchTerm) ||
-        p.phone.includes(searchTerm);
+        !term ||
+        p.name.toLowerCase().includes(term) ||
+        p.cpf.includes(term) ||
+        p.phone.includes(term);
 
       const matchAge =
         selectedAgeGroup === "ALL" || p.ageGroup === selectedAgeGroup;
@@ -156,55 +144,56 @@ function ParticipantesPage() {
       : 0;
 
   // Submeter cadastro de participante
-  const handleSaveParticipant = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!formData.name.trim() || !formData.birthDate) return;
-
+  const handleSaveParticipant = useCallback(async (data: { name: string; birthDate: string; cpf: string; phone: string }) => {
     try {
       const targetEvent = events[0];
       const newP = await addParticipant({
-        name: formData.name,
-        birthDate: formData.birthDate,
-        cpf: formData.cpf,
-        phone: formData.phone,
+        name: data.name,
+        birthDate: data.birthDate,
+        cpf: data.cpf,
+        phone: data.phone,
         eventId: targetEvent ? targetEvent.id : undefined,
         eventName: targetEvent ? targetEvent.name : "Ação de Saúde Comunitária",
       });
 
-      setFormData({ name: "", birthDate: "", cpf: "", phone: "" });
-      setNewParticipantOpen(false);
       showToast(
         `Participante ${newP.name} cadastrado e salvo no banco de dados! (${newP.age} anos · Faixa [${newP.ageGroup}])`
       );
     } catch (err: any) {
       showToast(`Erro ao salvar participante: ${err.message}`);
+      throw err;
     }
-  };
+  }, [events, addParticipant]);
 
   // Submeter novo atendimento no histórico do participante
-  const handleSaveAttendance = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!selectedParticipant || !attendanceForm.summary.trim()) return;
+  const handleSaveAttendance = useCallback(async (attData: {
+    eventName: string;
+    type: string;
+    responsible: string;
+    status: "Normal" | "Atenção" | "Alterado" | "Concluído";
+    summary: string;
+  }) => {
+    if (!selectedParticipant) return;
 
     try {
       const targetEvent = events[0];
-      const eventName = attendanceForm.eventName || targetEvent?.name || "Ação de Saúde Comunitária";
+      const eventName = attData.eventName || targetEvent?.name || "Ação de Saúde Comunitária";
 
       await addAttendance(selectedParticipant.id, {
         eventName,
-        type: attendanceForm.type,
-        responsible: attendanceForm.responsible,
-        status: attendanceForm.status,
-        summary: attendanceForm.summary,
+        type: attData.type,
+        responsible: attData.responsible,
+        status: attData.status,
+        summary: attData.summary,
         medicalRecordId: `PR-${selectedParticipant.id}`,
       });
 
-      setNewAttendanceOpen(false);
       showToast("Atendimento adicionado e salvo com sucesso no PostgreSQL!");
     } catch (err: any) {
       showToast(`Erro ao salvar atendimento: ${err.message}`);
+      throw err;
     }
-  };
+  }, [selectedParticipant, events, addAttendance]);
 
   // Abrir detalhes do participante
   const handleOpenDetails = (p: Participant) => {
@@ -295,15 +284,12 @@ function ParticipantesPage() {
 
         {/* Barra de Busca e Filtros */}
         <div className="flex flex-col gap-3.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative flex-1 max-w-md">
-            <Search className="absolute left-3.5 top-1/2 size-4.5 -translate-y-1/2 text-slate-400" />
-            <Input
-              placeholder="Buscar por nome, CPF ou WhatsApp..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="pl-10 text-sm h-10.5 rounded-xl bg-white border-slate-200"
-            />
-          </div>
+          <DebouncedSearchInput
+            placeholder="Buscar por nome, CPF ou WhatsApp..."
+            value={searchTerm}
+            onChange={setSearchTerm}
+            className="flex-1 max-w-md"
+          />
 
           <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0">
             <Filter className="size-4 text-slate-400 shrink-0" />
@@ -693,225 +679,21 @@ function ParticipantesPage() {
         </DialogContent>
       </Dialog>
 
-      {/* MODAL 2: Cadastro de Novo Participante */}
-      <Dialog open={newParticipantOpen} onOpenChange={setNewParticipantOpen}>
-        <DialogContent className="w-[95vw] sm:max-w-2xl md:max-w-3xl max-h-[92vh] overflow-y-auto p-5 sm:p-7">
-          <div className="flex items-center gap-3.5 pb-4 border-b border-border">
-            <div className="size-11 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0 border border-primary/20">
-              <UserPlus className="size-5" />
-            </div>
-            <div>
-              <DialogTitle className="font-display text-xl sm:text-2xl font-bold text-foreground">
-                Cadastrar Novo Participante
-              </DialogTitle>
-              <DialogDescription className="text-xs sm:text-sm text-muted-foreground mt-0.5">
-                Preencha os dados de identificação e contato. A idade e a faixa etária são calculadas automaticamente.
-              </DialogDescription>
-            </div>
-          </div>
+      {/* MODAL 2: Cadastro de Novo Participante (Isolado para performance) */}
+      <CadastrarParticipanteModal
+        open={newParticipantOpen}
+        onOpenChange={setNewParticipantOpen}
+        onSave={handleSaveParticipant}
+      />
 
-          <form onSubmit={handleSaveParticipant} className="space-y-5 pt-3">
-            {/* Nome Completo */}
-            <div className="space-y-2">
-              <Label htmlFor="part-name" className="text-sm font-semibold text-foreground">Nome completo</Label>
-              <Input
-                id="part-name"
-                placeholder="Ex: Maria José de Oliveira"
-                value={formData.name}
-                onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-                required
-                className="text-base sm:text-sm h-11 rounded-xl"
-              />
-            </div>
-
-            {/* Data de Nascimento com feedback de Idade & CPF em 2 Colunas */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="part-birth" className="text-sm font-semibold text-foreground">Data de nascimento</Label>
-                <Input
-                  id="part-birth"
-                  type="date"
-                  value={formData.birthDate}
-                  onChange={(e) => setFormData({ ...formData, birthDate: e.target.value })}
-                  required
-                  className="text-base sm:text-sm h-11 rounded-xl"
-                />
-
-                {calculatedAge ? (
-                  <div className="flex items-center justify-between rounded-xl bg-primary/10 border border-primary/25 px-3 py-2 text-xs sm:text-sm">
-                    <span className="flex items-center gap-1.5 text-primary font-medium">
-                      <CheckCircle2 className="size-4 shrink-0" />
-                      Idade: <strong className="font-bold">{calculatedAge.age} anos</strong>
-                    </span>
-                    <span className="rounded-full bg-primary/20 text-primary font-bold px-2.5 py-0.5 text-xs">
-                      Faixa: {calculatedAge.group} anos
-                    </span>
-                  </div>
-                ) : (
-                  <p className="text-xs text-muted-foreground">
-                    Selecione a data para calcular idade automaticamente.
-                  </p>
-                )}
-              </div>
-
-              {/* CPF */}
-              <div className="space-y-2">
-                <Label htmlFor="part-cpf" className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                  <Fingerprint className="size-4 text-muted-foreground" />
-                  CPF
-                </Label>
-                <Input
-                  id="part-cpf"
-                  placeholder="000.000.000-00"
-                  maxLength={14}
-                  value={formData.cpf}
-                  onChange={(e) => setFormData({ ...formData, cpf: formatCPF(e.target.value) })}
-                  required
-                  className="text-base sm:text-sm h-11 rounded-xl"
-                />
-              </div>
-            </div>
-
-            {/* WhatsApp / Telefone */}
-            <div className="space-y-2">
-              <Label htmlFor="part-phone" className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                <Phone className="size-4 text-muted-foreground" />
-                Número do WhatsApp / Telefone
-              </Label>
-              <Input
-                id="part-phone"
-                placeholder="(67) 99999-9999"
-                maxLength={15}
-                value={formData.phone}
-                onChange={(e) => setFormData({ ...formData, phone: formatPhone(e.target.value) })}
-                required
-                className="text-base sm:text-sm h-11 rounded-xl"
-              />
-            </div>
-
-            <DialogFooter className="gap-3 pt-4 border-t border-border">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setNewParticipantOpen(false)}
-                className="h-11 text-sm px-6 font-semibold rounded-xl"
-              >
-                Cancelar
-              </Button>
-              <Button type="submit" className="h-11 text-sm px-7 font-semibold rounded-xl shadow-md">
-                Concluir Cadastro
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      {/* MODAL 3: Adicionar Atendimento no Histórico */}
-      <Dialog open={newAttendanceOpen} onOpenChange={setNewAttendanceOpen}>
-        <DialogContent className="w-[95vw] sm:max-w-2xl md:max-w-3xl max-h-[92vh] overflow-y-auto p-5 sm:p-7">
-          <div className="flex items-center gap-3.5 pb-4 border-b border-border">
-            <div className="size-11 rounded-xl bg-blue-500/10 text-blue-600 flex items-center justify-center shrink-0 border border-blue-500/20">
-              <ClipboardList className="size-5" />
-            </div>
-            <div>
-              <DialogTitle className="font-display text-xl sm:text-2xl font-bold text-foreground">
-                Registrar Atendimento / Participação
-              </DialogTitle>
-              <DialogDescription className="text-xs sm:text-sm text-muted-foreground mt-0.5">
-                Adicione um novo registro à linha do tempo de <strong>{selectedParticipant?.name}</strong>.
-              </DialogDescription>
-            </div>
-          </div>
-
-          <form onSubmit={handleSaveAttendance} className="space-y-5 pt-3">
-            <div className="space-y-2">
-              <Label htmlFor="att-event" className="text-sm font-semibold text-foreground">Ação / Local do Evento</Label>
-              <Input
-                id="att-event"
-                value={attendanceForm.eventName}
-                onChange={(e) => setAttendanceForm({ ...attendanceForm, eventName: e.target.value })}
-                required
-                className="text-base sm:text-sm h-11 rounded-xl"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="att-type" className="text-sm font-semibold text-foreground">Tipo de Atendimento</Label>
-                <select
-                  id="att-type"
-                  value={attendanceForm.type}
-                  onChange={(e) => setAttendanceForm({ ...attendanceForm, type: e.target.value })}
-                  className="w-full rounded-xl border border-input bg-background px-3.5 py-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-medium"
-                >
-                  <option value="Triagem de Sinais Vitais">Triagem de Sinais Vitais</option>
-                  <option value="Avaliação Funcional">Avaliação Funcional</option>
-                  <option value="Acompanhamento Fisioterapêutico">Acompanhamento Fisioterapêutico</option>
-                  <option value="Orientações Posturais">Orientações Posturais</option>
-                </select>
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="att-status" className="text-sm font-semibold text-foreground">Resultado</Label>
-                <select
-                  id="att-status"
-                  value={attendanceForm.status}
-                  onChange={(e) =>
-                    setAttendanceForm({
-                      ...attendanceForm,
-                      status: e.target.value as any,
-                    })
-                  }
-                  className="w-full rounded-xl border border-input bg-background px-3.5 py-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-medium"
-                >
-                  <option value="Normal">Normal</option>
-                  <option value="Atenção">Atenção</option>
-                  <option value="Alterado">Alterado</option>
-                  <option value="Concluído">Concluído</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="att-resp" className="text-sm font-semibold text-foreground">Profissional Responsável</Label>
-              <Input
-                id="att-resp"
-                placeholder="Ex: Profissional de Saúde"
-                value={attendanceForm.responsible}
-                onChange={(e) => setAttendanceForm({ ...attendanceForm, responsible: e.target.value })}
-                required
-                className="text-base sm:text-sm h-11 rounded-xl"
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="att-sum" className="text-sm font-semibold text-foreground">Resumo do Atendimento</Label>
-              <Input
-                id="att-sum"
-                placeholder="Ex: Pressão aferida, orientações ergonômicas passadas..."
-                value={attendanceForm.summary}
-                onChange={(e) => setAttendanceForm({ ...attendanceForm, summary: e.target.value })}
-                required
-                className="text-base sm:text-sm h-11 rounded-xl"
-              />
-            </div>
-
-            <DialogFooter className="gap-3 pt-4 border-t border-border">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setNewAttendanceOpen(false)}
-                className="h-11 text-sm px-6 font-semibold rounded-xl"
-              >
-                Cancelar
-              </Button>
-              <Button type="submit" className="h-11 text-sm px-7 font-semibold rounded-xl shadow-md">
-                Salvar Atendimento
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      {/* MODAL 3: Adicionar Atendimento no Histórico (Isolado para performance) */}
+      <NovoAtendimentoModal
+        open={newAttendanceOpen}
+        onOpenChange={setNewAttendanceOpen}
+        participantName={selectedParticipant?.name}
+        defaultEventName={events[0]?.name}
+        onSave={handleSaveAttendance}
+      />
     </AppLayout>
   );
 }

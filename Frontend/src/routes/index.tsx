@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useState, useMemo, useEffect, useRef, type FormEvent } from "react";
+import { useState, useMemo, useEffect, useRef, useCallback, type FormEvent } from "react";
 import {
   AlertTriangle,
   Calendar,
@@ -51,18 +51,12 @@ import {
   formatDisplayDate,
 } from "@/lib/dashboard-data";
 import { createTriageApi } from "@/lib/api";
-import {
-  useParticipants,
-  calculateAge,
-  formatCPF,
-  formatPhone,
-  cleanPhoneForWhatsApp,
-  Participant,
-  extractAlterationsDetails,
-} from "@/lib/participants";
+import { useParticipants, Participant, extractAlterationsDetails, cleanPhoneForWhatsApp } from "@/lib/participants";
 import { useTriages, TriageRecord } from "@/lib/triages";
-
 import { ClientTriagesView } from "@/components/client-triages-view";
+import { CadastrarParticipanteModal } from "@/components/cadastrar-participante-modal";
+import { NovaTriagemModal } from "@/components/nova-triagem-modal";
+import { DebouncedSearchInput } from "@/components/debounced-search-input";
 
 type DashboardSearch = { campanha?: string };
 
@@ -150,28 +144,6 @@ function DashboardPage() {
     endDate: new Date().toISOString().split("T")[0],
     location: "",
   });
-
-  // Formulário: Nova Triagem (sem valores pré-definidos para não induzir a erro)
-  const [triageForm, setTriageForm] = useState({
-    participantId: "",
-    participantName: "",
-    pa: "",
-    spo2: "",
-    heartRate: "",
-    weight: "",
-    height: "",
-    observation: "",
-  });
-
-  // Formulário: Cadastro Rápido de Participante
-  const [personForm, setPersonForm] = useState({
-    name: "",
-    birthDate: "",
-    cpf: "",
-    phone: "",
-  });
-
-  const agePreview = calculateAge(personForm.birthDate);
 
   // Campanha atualmente ativa (se selecionada)
   const activeCampaign: DashboardEvent = useMemo(() => {
@@ -303,11 +275,32 @@ function DashboardPage() {
     };
   }, [campaignTriages, activeCampaign, settings]);
 
-  // Participantes da campanha ativa
+  // Participantes da campanha ativa (participantes cadastrados no evento OU que realizaram triagem nele)
   const campaignParticipants = useMemo(() => {
     if (!activeCampaignId) return participants;
-    return participants.filter((p) => p.eventId === activeCampaign.id);
-  }, [participants, activeCampaignId, activeCampaign.id]);
+
+    // Obtém IDs e nomes dos participantes que realizaram triagem nesta campanha
+    const activeTriages = campaignTriages.filter(
+      (t) => !activeCampaign.id || t.eventId === activeCampaign.id
+    );
+
+    const attendedParticipantIds = new Set(
+      activeTriages.map((t) => t.participantId).filter(Boolean)
+    );
+    const attendedParticipantNames = new Set(
+      activeTriages.map((t) => (t.participantName || "").trim().toLowerCase()).filter(Boolean)
+    );
+
+    return participants.filter((p) => {
+      // Caso 1: Cadastrado originariamente neste evento
+      if (p.eventId === activeCampaign.id) return true;
+      // Caso 2: Possui triagem com o ID do participante neste evento
+      if (p.id && attendedParticipantIds.has(p.id)) return true;
+      // Caso 3: Possui triagem com o mesmo nome do participante neste evento
+      if (p.name && attendedParticipantNames.has(p.name.trim().toLowerCase())) return true;
+      return false;
+    });
+  }, [participants, campaignTriages, activeCampaignId, activeCampaign.id]);
 
   // Participantes filtrados pela busca na campanha
   const filteredCampaignParticipants = useMemo(() => {
@@ -339,31 +332,6 @@ function DashboardPage() {
       { age: "60+", count: counts["60+"] },
     ];
   }, [campaignParticipants]);
-
-  // Cálculo do IMC em tempo real para a triagem
-  const calculatedIMC = useMemo(() => {
-    const weightNum = parseFloat(triageForm.weight.replace(",", "."));
-    const heightRaw = parseFloat(triageForm.height.replace(",", "."));
-
-    if (!weightNum || !heightRaw || weightNum <= 0 || heightRaw <= 0) {
-      return null;
-    }
-
-    // Se altura digitada em cm (ex: 170), converte para metros (1.70)
-    const heightInMeters = heightRaw > 3 ? heightRaw / 100 : heightRaw;
-    if (heightInMeters <= 0) return null;
-
-    const imc = weightNum / (heightInMeters * heightInMeters);
-    const classification = classifyIMC(imc, settings);
-
-    return {
-      value: imc.toFixed(1),
-      num: imc,
-      category: classification.category,
-      status: classification.status,
-      badgeClass: classification.badgeClass,
-    };
-  }, [triageForm.weight, triageForm.height, settings]);
 
   // Salvar Nova Campanha (nome, data início, data fim, endereço completo com número no mesmo campo)
   const handleCreateCampaign = async (e: FormEvent) => {
@@ -668,18 +636,27 @@ function DashboardPage() {
   };
 
   // Salvar Nova Triagem
-  const handleSaveTriage = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!triageForm.participantName.trim()) {
-      showToast("Selecione ou cadastre o participante antes de salvar.");
-      return;
-    }
-
-    const [sysStr, diaStr] = triageForm.pa.split("/");
+  const handleSaveTriageModal = useCallback(async (data: {
+    participantId?: string;
+    participantName: string;
+    pa: string;
+    spo2: string;
+    heartRate: string;
+    weight: string;
+    height: string;
+    observation: string;
+    calculatedIMC?: {
+      value: number;
+      category: string;
+      status: "Normal" | "Atenção" | "Alterado";
+      badgeClass: string;
+    };
+  }) => {
+    const [sysStr, diaStr] = data.pa.split("/");
     const sys = parseInt(sysStr || "") || 0;
     const dia = parseInt(diaStr || "") || 0;
-    const ox = parseFloat(triageForm.spo2) || 0;
-    const hr = parseFloat(triageForm.heartRate) || 0;
+    const ox = parseFloat(data.spo2) || 0;
+    const hr = parseFloat(data.heartRate) || 0;
 
     let status: "Normal" | "Atenção" | "Alterado" = "Normal";
     const alterationsList: string[] = [];
@@ -687,16 +664,15 @@ function DashboardPage() {
     // 1. Regras de Pressão Arterial
     if (sys > 0 && dia > 0) {
       if (sys < settings.systolicMin || sys > settings.systolicMax || dia < settings.diastolicMin || dia > settings.diastolicMax) {
-        alterationsList.push(`Pressão Arterial Alterada (${triageForm.pa} mmHg)`);
+        alterationsList.push(`Pressão Arterial Alterada (${data.pa} mmHg)`);
         status = "Alterado";
       } else if (sys >= 130 || dia >= 85) {
-        // Pré-hipertensão / Limítrofe (SBC: PAS 130-139 ou PAD 85-89 mmHg)
-        alterationsList.push(`Pressão Arterial Limítrofe (${triageForm.pa} mmHg)`);
+        alterationsList.push(`Pressão Arterial Limítrofe (${data.pa} mmHg)`);
         if (status === "Normal") status = "Atenção";
       }
     }
 
-    // 2. Regras de SpO2 (Mínima e Máxima)
+    // 2. Regras de SpO2
     const oxMin = settings.oxygenMin ?? 95;
     const oxMax = settings.oxygenMax ?? 100;
     if (ox > 0) {
@@ -715,22 +691,21 @@ function DashboardPage() {
     }
 
     // 4. Regras de IMC
-    if (calculatedIMC) {
-      if (calculatedIMC.status === "Alterado") {
-        alterationsList.push(`IMC Alterado (${calculatedIMC.category} - ${calculatedIMC.value})`);
+    if (data.calculatedIMC) {
+      if (data.calculatedIMC.status === "Alterado") {
+        alterationsList.push(`IMC Alterado (${data.calculatedIMC.category} - ${data.calculatedIMC.value})`);
         status = "Alterado";
-      } else if (calculatedIMC.status === "Atenção") {
-        alterationsList.push(`IMC em Atenção (${calculatedIMC.category} - ${calculatedIMC.value})`);
+      } else if (data.calculatedIMC.status === "Atenção") {
+        alterationsList.push(`IMC em Atenção (${data.calculatedIMC.category} - ${data.calculatedIMC.value})`);
         if (status === "Normal") status = "Atenção";
       }
     }
 
-    // Monta o resumo detalhado deixando explícito o que está alterado ou se tudo está normal
-    const paText = triageForm.pa ? `PA ${triageForm.pa}` : "";
-    const spo2Text = triageForm.spo2 ? `SpO₂ ${triageForm.spo2}%` : "";
-    const hrText = triageForm.heartRate ? `FC ${triageForm.heartRate} bpm` : "";
-    const imcPart = calculatedIMC ? ` · IMC ${calculatedIMC.value} (${calculatedIMC.category})` : "";
-    const obsPart = triageForm.observation.trim() ? ` · Obs: ${triageForm.observation.trim()}` : "";
+    const paText = data.pa ? `PA ${data.pa}` : "";
+    const spo2Text = data.spo2 ? `SpO₂ ${data.spo2}%` : "";
+    const hrText = data.heartRate ? `FC ${data.heartRate} bpm` : "";
+    const imcPart = data.calculatedIMC ? ` · IMC ${data.calculatedIMC.value} (${data.calculatedIMC.category})` : "";
+    const obsPart = data.observation.trim() ? ` · Obs: ${data.observation.trim()}` : "";
 
     const vitalsSummary = [paText, spo2Text, hrText].filter(Boolean).join(" · ");
     const diagnosisText = alterationsList.length > 0 
@@ -741,21 +716,20 @@ function DashboardPage() {
 
     try {
       await addTriage({
-        participantId: triageForm.participantId || undefined,
-        participantName: triageForm.participantName,
+        participantId: data.participantId || undefined,
+        participantName: data.participantName,
         eventId: activeCampaign.id,
         responsible: user.name || "Profissional Clínico",
         status,
         systolic: sys,
         diastolic: dia,
-        spo2: Number(triageForm.spo2) || 0,
-        heartRate: Number(triageForm.heartRate) || 0,
+        spo2: Number(data.spo2) || 0,
+        heartRate: Number(data.heartRate) || 0,
         result: resultString,
       });
 
-      // Registra no histórico do participante
-      if (triageForm.participantId) {
-        addAttendance(triageForm.participantId, {
+      if (data.participantId) {
+        addAttendance(data.participantId, {
           eventName: activeCampaign.name,
           type: "Triagem de Sinais Vitais",
           responsible: user.name || "Profissional Clínico",
@@ -765,81 +739,57 @@ function DashboardPage() {
         });
       }
 
-      // Busca o telefone do participante selecionado
-      const currentParticipant = participants.find((p) => p.id === triageForm.participantId);
+      const currentParticipant = participants.find((p) => p.id === data.participantId);
 
       setLastTriageData({
-        participantName: triageForm.participantName,
+        participantName: data.participantName,
         phone: currentParticipant?.phone || "",
         status,
-        pa: triageForm.pa,
-        spo2: triageForm.spo2,
-        heartRate: triageForm.heartRate,
-        imc: calculatedIMC ? calculatedIMC.value : undefined,
-        imcCategory: calculatedIMC ? calculatedIMC.category : undefined,
-        obs: triageForm.observation.trim() || undefined,
+        pa: data.pa,
+        spo2: data.spo2,
+        heartRate: data.heartRate,
+        imc: data.calculatedIMC ? String(data.calculatedIMC.value) : undefined,
+        imcCategory: data.calculatedIMC ? data.calculatedIMC.category : undefined,
+        obs: data.observation.trim() || undefined,
         alterations: alterationsList,
         campaignName: activeCampaign.name,
       });
 
       await refreshEvents();
-      setTriageDialogOpen(false);
       setTriageSuccessModalOpen(true);
-      setTriageForm({
-        participantId: "",
-        participantName: "",
-        pa: "",
-        spo2: "",
-        heartRate: "",
-        weight: "",
-        height: "",
-        observation: "",
-      });
       showToast(alterationsList.length > 0 
         ? `Triagem salva: ${alterationsList.join(" | ")}`
         : "Triagem registrada com sucesso! Todos os parâmetros normais."
       );
     } catch (err: any) {
-      setTriageDialogOpen(false);
       showToast("Triagem registrada no sistema!");
     }
-  };
+  }, [settings, activeCampaign, user, addTriage, addAttendance, participants, refreshEvents]);
 
   // Salvar Novo Participante
-  const handleSavePerson = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!personForm.name || !personForm.birthDate) return;
-
+  const handleSavePersonModal = useCallback(async (data: { name: string; birthDate: string; cpf: string; phone: string }) => {
     try {
       const newP = await addParticipant({
-        name: personForm.name,
-        birthDate: personForm.birthDate,
-        cpf: personForm.cpf,
-        phone: personForm.phone,
+        name: data.name,
+        birthDate: data.birthDate,
+        cpf: data.cpf,
+        phone: data.phone,
         eventId: activeCampaign.id,
         eventName: activeCampaign.name,
       });
 
-      setPersonForm({ name: "", birthDate: "", cpf: "", phone: "" });
-      setPersonDialogOpen(false);
-
-      // Se o cadastro foi chamado a partir da modal de Nova Triagem, reabre a triagem já com o participante selecionado!
       if (openTriageAfterPerson) {
         setOpenTriageAfterPerson(false);
-        setTriageForm((prev) => ({
-          ...prev,
-          participantId: newP.id,
-          participantName: newP.name,
-        }));
         setTriageDialogOpen(true);
-        showToast(`Participante ${newP.name} cadastrado e salvo no banco de dados! Retornando para a Triagem.`);
+        showToast(`Participante ${newP.name} cadastrado! Retornando para a Triagem.`);
       } else {
         showToast(`Participante ${newP.name} cadastrado e salvo no PostgreSQL!`);
       }
     } catch (err: any) {
       showToast(`Erro ao salvar participante: ${err.message}`);
+      throw err;
     }
-  };
+  }, [activeCampaign, addParticipant, openTriageAfterPerson]);
 
   // Abrir histórico do participante
   const handleOpenParticipantHistory = (p: Participant) => {
@@ -861,10 +811,11 @@ function DashboardPage() {
             id="header-back-campaigns"
             variant="ghost"
             onClick={() => setActiveCampaignId(null)}
-            className="-ml-3 gap-2 text-base font-semibold text-slate-700 hover:text-slate-900 hover:bg-slate-100 rounded-xl"
+            className="-ml-2 sm:-ml-3 gap-1.5 sm:gap-2 text-sm sm:text-base font-semibold text-slate-700 hover:text-slate-900 hover:bg-slate-100 rounded-xl px-2 sm:px-3 h-9"
           >
-            <ArrowLeft className="size-4.5" />
-            Voltar para todas as campanhas
+            <ArrowLeft className="size-4 sm:size-4.5" />
+            <span className="hidden sm:inline">Voltar para todas as campanhas</span>
+            <span className="sm:hidden">Campanhas</span>
           </Button>
         ) : (
           <>
@@ -878,32 +829,32 @@ function DashboardPage() {
       }
       actions={
         activeCampaignId ? (
-          <>
+          <div className="flex items-center gap-1.5 sm:gap-2.5">
             <Button
               id="header-new-participant"
               variant="outline"
               onClick={() => setPersonDialogOpen(true)}
-              className="gap-2 h-10 px-4 text-sm font-semibold rounded-xl border-slate-300 text-slate-700 hover:bg-slate-50"
+              className="gap-1.5 sm:gap-2 h-9 sm:h-10 px-2.5 sm:px-4 text-xs sm:text-sm font-semibold rounded-xl border-slate-300 text-slate-700 hover:bg-slate-50"
             >
-              <UserPlus className="size-4 text-[#025373]" />
-              Novo Participante
+              <UserPlus className="size-3.5 sm:size-4 text-[#025373]" />
+              <span className="hidden xs:inline">Novo</span> Participante
             </Button>
             <Button
               id="header-new-triage"
               onClick={() => setTriageDialogOpen(true)}
-              className="gap-2 h-10 px-5 text-sm font-semibold rounded-xl shadow-xs"
+              className="gap-1.5 sm:gap-2 h-9 sm:h-10 px-3 sm:px-5 text-xs sm:text-sm font-semibold rounded-xl shadow-xs"
             >
-              <Plus className="size-4.5" />
-              Nova Triagem
+              <Plus className="size-3.5 sm:size-4.5" />
+              <span className="hidden xs:inline">Nova</span> Triagem
             </Button>
-          </>
+          </div>
         ) : (
           <Button
             id="header-create-campaign"
             onClick={() => setCreateCampaignOpen(true)}
-            className="gap-2 h-10 px-5 text-sm font-semibold rounded-xl shadow-xs"
+            className="gap-1.5 sm:gap-2 h-9 sm:h-10 px-3.5 sm:px-5 text-xs sm:text-sm font-semibold rounded-xl shadow-xs"
           >
-            <Plus className="size-4.5" />
+            <Plus className="size-3.5 sm:size-4.5" />
             Criar Campanha
           </Button>
         )
@@ -917,52 +868,52 @@ function DashboardPage() {
           <div className="space-y-8 animate-in fade-in duration-200">
 
             {/* Métricas Resumidas Gerais */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm hover:shadow-md transition-shadow">
-                <div className="flex items-center justify-between text-slate-500 mb-3">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-600">Campanhas Ativas</span>
-                  <div className="flex size-11 items-center justify-center rounded-2xl bg-sky-50 text-sky-600">
-                    <Megaphone className="size-5" />
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 sm:gap-5">
+              <div className="rounded-xl sm:rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-6 shadow-xs sm:shadow-sm hover:shadow-md transition-shadow">
+                <div className="flex items-center justify-between text-slate-500 mb-2 sm:mb-3">
+                  <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-600 line-clamp-1">Campanhas Ativas</span>
+                  <div className="flex size-8 sm:size-11 items-center justify-center rounded-xl sm:rounded-2xl bg-sky-50 text-sky-600 shrink-0">
+                    <Megaphone className="size-4 sm:size-5" />
                   </div>
                 </div>
-                <p className="font-display text-4xl font-extrabold text-slate-900" suppressHydrationWarning>
+                <p className="font-display text-2xl sm:text-4xl font-extrabold text-slate-900" suppressHydrationWarning>
                   {events.length}
                 </p>
-                <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-semibold text-sky-700">
-                  <span>+ Ver campanhas</span>
-                  <ArrowRight className="size-3.5" />
+                <div className="mt-2.5 sm:mt-4 pt-2 sm:pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] sm:text-xs font-semibold text-sky-700">
+                  <span className="truncate">+ Ver campanhas</span>
+                  <ArrowRight className="size-3 sm:size-3.5 shrink-0" />
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm hover:shadow-md transition-shadow">
-                <div className="flex items-center justify-between text-slate-500 mb-3">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-600">Total de Participantes</span>
-                  <div className="flex size-11 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
-                    <Users className="size-5" />
+              <div className="rounded-xl sm:rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-6 shadow-xs sm:shadow-sm hover:shadow-md transition-shadow">
+                <div className="flex items-center justify-between text-slate-500 mb-2 sm:mb-3">
+                  <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-600 line-clamp-1">Total de Participantes</span>
+                  <div className="flex size-8 sm:size-11 items-center justify-center rounded-xl sm:rounded-2xl bg-emerald-50 text-emerald-600 shrink-0">
+                    <Users className="size-4 sm:size-5" />
                   </div>
                 </div>
-                <p className="font-display text-4xl font-extrabold text-slate-900" suppressHydrationWarning>
+                <p className="font-display text-2xl sm:text-4xl font-extrabold text-slate-900" suppressHydrationWarning>
                   {participants.length}
                 </p>
-                <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-semibold text-emerald-700">
-                  <span>+ Ver participantes</span>
-                  <ArrowRight className="size-3.5" />
+                <div className="mt-2.5 sm:mt-4 pt-2 sm:pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] sm:text-xs font-semibold text-emerald-700">
+                  <span className="truncate">+ Participantes</span>
+                  <ArrowRight className="size-3 sm:size-3.5 shrink-0" />
                 </div>
               </div>
 
-              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm hover:shadow-md transition-shadow">
-                <div className="flex items-center justify-between text-slate-500 mb-3">
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-600">Triagens Realizadas</span>
-                  <div className="flex size-11 items-center justify-center rounded-2xl bg-purple-50 text-purple-600">
-                    <CheckCircle2 className="size-5" />
+              <div className="col-span-2 sm:col-span-1 rounded-xl sm:rounded-2xl border border-slate-200/80 bg-white p-3.5 sm:p-6 shadow-xs sm:shadow-sm hover:shadow-md transition-shadow">
+                <div className="flex items-center justify-between text-slate-500 mb-2 sm:mb-3">
+                  <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-slate-600 line-clamp-1">Triagens Realizadas</span>
+                  <div className="flex size-8 sm:size-11 items-center justify-center rounded-xl sm:rounded-2xl bg-purple-50 text-purple-600 shrink-0">
+                    <CheckCircle2 className="size-4 sm:size-5" />
                   </div>
                 </div>
-                <p className="font-display text-4xl font-extrabold text-slate-900" suppressHydrationWarning>
+                <p className="font-display text-2xl sm:text-4xl font-extrabold text-slate-900" suppressHydrationWarning>
                   {events.reduce((acc, ev) => acc + (ev.metrics?.triagesDone || 0), 0)}
                 </p>
-                <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-semibold text-purple-700">
-                  <span>+ Acessar relatório</span>
-                  <ArrowRight className="size-3.5" />
+                <div className="mt-2.5 sm:mt-4 pt-2 sm:pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] sm:text-xs font-semibold text-purple-700">
+                  <span className="truncate">+ Acessar relatório</span>
+                  <ArrowRight className="size-3 sm:size-3.5 shrink-0" />
                 </div>
               </div>
             </div>
@@ -1003,7 +954,7 @@ function DashboardPage() {
               ) : (
                 <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
                   {events.map((camp) => {
-                    const partCount = participants.filter((p) => p.eventId === camp.id).length;
+                    const partCount = camp.metrics?.attended ?? participants.filter((p) => p.eventId === camp.id).length;
                     const triagesCount = camp.metrics?.triagesDone || 0;
 
                     return (
@@ -1329,16 +1280,13 @@ function DashboardPage() {
                   </p>
                 </div>
 
-                {/* Busca rápida */}
-                <div className="relative w-full sm:w-72">
-                  <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
-                  <Input
-                    placeholder="Buscar participante..."
-                    value={participantSearch}
-                    onChange={(e) => setParticipantSearch(e.target.value)}
-                    className="pl-9 h-10 text-xs sm:text-sm bg-white border-slate-200 rounded-xl"
-                  />
-                </div>
+                {/* Busca rápida com debounce */}
+                <DebouncedSearchInput
+                  placeholder="Buscar participante..."
+                  value={participantSearch}
+                  onChange={setParticipantSearch}
+                  className="w-full sm:w-72"
+                />
               </div>
 
               <div className="overflow-x-auto">
@@ -1686,243 +1634,20 @@ function DashboardPage() {
       {/* ============================================================== */}
       {/* MODAL 2: NOVA TRIAGEM (PA, SpO2, FC + IMC + Obs)               */}
       {/* ============================================================== */}
-      <Dialog open={triageDialogOpen} onOpenChange={setTriageDialogOpen}>
-        <DialogContent className="w-[95vw] sm:max-w-4xl md:max-w-5xl max-h-[92vh] overflow-y-auto p-5 sm:p-7">
-          <div className="flex items-center gap-3.5 pb-4 border-b border-border">
-            <div className="size-11 rounded-xl bg-blue-500/10 text-blue-600 flex items-center justify-center shrink-0 border border-blue-500/20">
-              <Stethoscope className="size-6" />
-            </div>
-            <div>
-              <DialogTitle className="font-display text-xl sm:text-2xl font-bold text-foreground">
-                Nova Triagem de Sinais Vitais
-              </DialogTitle>
-              <DialogDescription className="text-xs sm:text-sm text-muted-foreground mt-0.5">
-                Campanha ativa: <strong>{activeCampaign.name}</strong>
-              </DialogDescription>
-            </div>
-          </div>
-
-          <form onSubmit={handleSaveTriage} className="space-y-5 pt-3">
-            {/* Seleção do Participante */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <Label htmlFor="t-part-select" className="text-sm font-semibold text-foreground">
-                  Participante
-                </Label>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setOpenTriageAfterPerson(true);
-                    setTriageDialogOpen(false);
-                    setPersonDialogOpen(true);
-                  }}
-                  className="h-8 px-3 text-xs font-semibold text-primary gap-1.5 hover:bg-primary/10 rounded-lg"
-                >
-                  <Plus className="size-3.5" />
-                  Novo Cadastro
-                </Button>
-              </div>
-
-              {participants.length > 0 ? (
-                <select
-                  id="t-part-select"
-                  value={triageForm.participantId}
-                  onChange={(e) => {
-                    const selId = e.target.value;
-                    const p = participants.find((item) => item.id === selId);
-                    setTriageForm({
-                      ...triageForm,
-                      participantId: selId,
-                      participantName: p ? p.name : "",
-                    });
-                  }}
-                  required
-                  className="w-full rounded-xl border border-input bg-background px-3.5 py-3 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring cursor-pointer font-medium"
-                >
-                  <option value="">Selecione o participante cadastrado...</option>
-                  {participants.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} — CPF: {p.cpf || "S/ CPF"} ({p.age} anos)
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <div className="rounded-xl border border-dashed border-border p-5 text-center space-y-2 bg-muted/20">
-                  <p className="text-sm text-muted-foreground">Nenhum participante cadastrado ainda.</p>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      setOpenTriageAfterPerson(true);
-                      setTriageDialogOpen(false);
-                      setPersonDialogOpen(true);
-                    }}
-                    className="text-sm gap-1.5 h-10 px-4 rounded-xl"
-                  >
-                    <UserPlus className="size-4 text-primary" />
-                    Cadastrar participante agora
-                  </Button>
-                </div>
-              )}
-            </div>
-
-            {/* Sinais Vitais Convencionais em Grid de 3 Colunas no Desktop */}
-            <div className="space-y-2">
-              <Label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                Sinais Vitais
-              </Label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                <div className="space-y-1.5 rounded-xl border border-border/70 bg-card p-3.5">
-                  <Label htmlFor="t-pa" className="text-xs sm:text-sm font-semibold">
-                    Pressão arterial (mmHg)
-                  </Label>
-                  <Input
-                    id="t-pa"
-                    placeholder="Ex: 120/80"
-                    value={triageForm.pa}
-                    onChange={(e) => setTriageForm({ ...triageForm, pa: e.target.value })}
-                    required
-                    className="text-sm h-11 rounded-xl"
-                  />
-                  <p className="text-[11px] text-muted-foreground font-mono">
-                    Ref: {settings.systolicMin}–{settings.systolicMax} x {settings.diastolicMin}–{settings.diastolicMax}
-                  </p>
-                </div>
-
-                <div className="space-y-1.5 rounded-xl border border-border/70 bg-card p-3.5">
-                  <Label htmlFor="t-spo2" className="text-xs sm:text-sm font-semibold">
-                    SpO₂ (%)
-                  </Label>
-                  <Input
-                    id="t-spo2"
-                    type="number"
-                    placeholder="Ex: 97"
-                    value={triageForm.spo2}
-                    onChange={(e) => setTriageForm({ ...triageForm, spo2: e.target.value })}
-                    required
-                    className="text-sm h-11 rounded-xl"
-                  />
-                  <p className="text-[11px] text-muted-foreground font-mono">
-                    Ref: {settings.oxygenMin}%–{settings.oxygenMax ?? 100}%
-                  </p>
-                </div>
-
-                <div className="space-y-1.5 rounded-xl border border-border/70 bg-card p-3.5">
-                  <Label htmlFor="t-fc" className="text-xs sm:text-sm font-semibold">
-                    Freq. Cardíaca (bpm)
-                  </Label>
-                  <Input
-                    id="t-fc"
-                    type="number"
-                    placeholder="Ex: 72"
-                    value={triageForm.heartRate}
-                    onChange={(e) => setTriageForm({ ...triageForm, heartRate: e.target.value })}
-                    required
-                    className="text-sm h-11 rounded-xl"
-                  />
-                  <p className="text-[11px] text-muted-foreground font-mono">
-                    Ref: {settings.heartRateMin}–{settings.heartRateMax} bpm
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* SEÇÃO ADICIONADA: CÁLCULO DE IMC */}
-            <div className="rounded-xl border border-primary/25 bg-primary/5 p-4 sm:p-5 space-y-3">
-              <div className="flex items-center gap-2 text-primary font-bold text-sm">
-                <Scale className="size-4.5" />
-                <span>Antropometria & Cálculo de IMC</span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
-                <div className="space-y-1.5">
-                  <Label htmlFor="t-weight" className="text-xs font-semibold text-foreground">
-                    Peso (kg)
-                  </Label>
-                  <Input
-                    id="t-weight"
-                    type="number"
-                    step="0.1"
-                    placeholder="Ex: 72.5"
-                    value={triageForm.weight}
-                    onChange={(e) => setTriageForm({ ...triageForm, weight: e.target.value })}
-                    className="text-sm h-10 bg-card rounded-xl"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label htmlFor="t-height" className="text-xs font-semibold text-foreground">
-                    Altura (cm ou m)
-                  </Label>
-                  <Input
-                    id="t-height"
-                    type="number"
-                    step="0.01"
-                    placeholder="Ex: 172 ou 1.72"
-                    value={triageForm.height}
-                    onChange={(e) => setTriageForm({ ...triageForm, height: e.target.value })}
-                    className="text-sm h-10 bg-card rounded-xl"
-                  />
-                </div>
-
-                {/* Card reativo do cálculo do IMC */}
-                <div className="sm:pt-5">
-                  {calculatedIMC ? (
-                    <div className="flex items-center justify-between rounded-xl bg-card border border-border p-3 text-sm shadow-xs animate-in fade-in duration-200">
-                      <div>
-                        <span className="text-[11px] text-muted-foreground block">IMC Calculado:</span>
-                        <span className="text-base sm:text-lg font-bold font-display text-foreground">
-                          {calculatedIMC.value} <span className="text-xs font-normal text-muted-foreground">kg/m²</span>
-                        </span>
-                      </div>
-                      <span className={`rounded-full px-2.5 py-1 text-xs font-bold ${calculatedIMC.badgeClass}`}>
-                        {calculatedIMC.category}
-                      </span>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-muted-foreground leading-relaxed">
-                      Preencha peso e altura para classificar o IMC automaticamente.
-                    </p>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* SEÇÃO: OBSERVAÇÃO CLÍNICA */}
-            <div className="space-y-2">
-              <Label htmlFor="t-obs" className="text-sm font-semibold flex items-center gap-1.5">
-                <FileText className="size-4 text-muted-foreground" />
-                Observação Clínica e Conduta (Opcional)
-              </Label>
-              <Textarea
-                id="t-obs"
-                rows={3}
-                placeholder="Ex: Participante em jejum, refere queixa de dor na coluna ou tonturas frequentes..."
-                value={triageForm.observation}
-                onChange={(e) => setTriageForm({ ...triageForm, observation: e.target.value })}
-                className="text-sm resize-none rounded-xl"
-              />
-            </div>
-
-            <DialogFooter className="gap-3 pt-4 border-t border-border">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setTriageDialogOpen(false)}
-                className="h-11 text-sm px-6 font-semibold rounded-xl"
-              >
-                Cancelar
-              </Button>
-              <Button type="submit" className="h-11 text-sm px-7 font-semibold rounded-xl shadow-md">
-                Concluir Triagem
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <NovaTriagemModal
+        open={triageDialogOpen}
+        onOpenChange={setTriageDialogOpen}
+        campaignName={activeCampaign.name}
+        campaignId={activeCampaign.id}
+        participants={participants}
+        settings={settings}
+        onOpenNovoParticipante={() => {
+          setOpenTriageAfterPerson(true);
+          setTriageDialogOpen(false);
+          setPersonDialogOpen(true);
+        }}
+        onSaveTriage={handleSaveTriageModal}
+      />
 
       {/* ============================================================== */}
       {/* MODAL: SUCESSO DA TRIAGEM & ENCAMINHAR NO WHATSAPP             */}
@@ -2007,19 +1732,19 @@ function DashboardPage() {
                 {(() => {
                   const cleanedPhone = lastTriageData.phone ? cleanPhoneForWhatsApp(lastTriageData.phone) : "";
                   const waMessage = 
-`Olá, *${lastTriageData.participantName}*! 👋
+`Olá, *${lastTriageData.participantName}*!
 Aqui estão os resultados da sua *Triagem de Saúde* realizada na campanha *${lastTriageData.campaignName}*:
 
-🩺 *Sinais Vitais:*
+*Sinais Vitais:*
 • *Pressão Arterial (PA):* ${lastTriageData.pa || "N/A"} mmHg
 • *Oxigenação (SpO₂):* ${lastTriageData.spo2 ? `${lastTriageData.spo2}%` : "N/A"}
 • *Freq. Cardíaca (FC):* ${lastTriageData.heartRate ? `${lastTriageData.heartRate} bpm` : "N/A"}${
   lastTriageData.imc ? `\n• *IMC:* ${lastTriageData.imc} kg/m² (${lastTriageData.imcCategory})` : ""
 }${lastTriageData.obs ? `\n• *Observações:* ${lastTriageData.obs}` : ""}
 
-📊 *Avaliação Geral:* ${lastTriageData.status}
-${lastTriageData.alterations.length > 0 ? `⚠️ *Pontos de Atenção:* ${lastTriageData.alterations.join("; ")}\n` : ""}
-Obrigado por participar! Cuide bem da sua saúde. 💚
+*Avaliação Geral:* ${lastTriageData.status}
+${lastTriageData.alterations.length > 0 ? ` *Pontos de Atenção:* ${lastTriageData.alterations.join("; ")}\n` : ""}
+Obrigado por participar! Cuide bem da sua saúde. 
 _Equipe Conecta Saúde_`;
 
                   const waUrl = cleanedPhone
@@ -2057,122 +1782,17 @@ _Equipe Conecta Saúde_`;
       </Dialog>
 
       {/* ============================================================== */}
-      {/* MODAL 3: NOVO PARTICIPANTE                                     */}
+      {/* MODAL 3: NOVO PARTICIPANTE (Isolado para performance)          */}
       {/* ============================================================== */}
-      <Dialog
+      <CadastrarParticipanteModal
         open={personDialogOpen}
         onOpenChange={(open) => {
           setPersonDialogOpen(open);
           if (!open) setOpenTriageAfterPerson(false);
         }}
-      >
-        <DialogContent className="w-[95vw] sm:max-w-2xl md:max-w-3xl max-h-[92vh] overflow-y-auto p-5 sm:p-7">
-          <div className="flex items-center gap-3.5 pb-4 border-b border-border">
-            <div className="size-11 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0 border border-primary/20">
-              <UserPlus className="size-5" />
-            </div>
-            <div>
-              <DialogTitle className="font-display text-xl sm:text-2xl font-bold text-foreground">
-                Cadastrar Novo Participante
-              </DialogTitle>
-              <DialogDescription className="text-xs sm:text-sm text-muted-foreground mt-0.5">
-                Vincule o participante à campanha ativa: <strong>{activeCampaign.name}</strong>
-              </DialogDescription>
-            </div>
-          </div>
-
-          <form onSubmit={handleSavePerson} className="space-y-5 pt-3">
-            <div className="space-y-2">
-              <Label htmlFor="dp-name" className="text-sm font-semibold text-foreground">
-                Nome completo
-              </Label>
-              <Input
-                id="dp-name"
-                placeholder="Ex: Maria José da Silva"
-                value={personForm.name}
-                onChange={(e) => setPersonForm({ ...personForm, name: e.target.value })}
-                required
-                className="text-base sm:text-sm h-11 rounded-xl"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="dp-birth" className="text-sm font-semibold text-foreground">
-                  Data de nascimento
-                </Label>
-                <Input
-                  id="dp-birth"
-                  type="date"
-                  value={personForm.birthDate}
-                  onChange={(e) => setPersonForm({ ...personForm, birthDate: e.target.value })}
-                  required
-                  className="text-base sm:text-sm h-11 rounded-xl"
-                />
-                {agePreview ? (
-                  <div className="flex items-center justify-between rounded-xl bg-primary/10 border border-primary/25 px-3 py-2 text-xs sm:text-sm">
-                    <span className="text-primary font-medium">
-                      Idade: <strong>{agePreview.age} anos</strong>
-                    </span>
-                    <span className="rounded-full bg-primary/20 text-primary font-bold px-2.5 py-0.5 text-xs">
-                      Faixa: {agePreview.group} anos
-                    </span>
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="dp-cpf" className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                  <Fingerprint className="size-4 text-muted-foreground" />
-                  CPF
-                </Label>
-                <Input
-                  id="dp-cpf"
-                  placeholder="000.000.000-00"
-                  maxLength={14}
-                  value={personForm.cpf}
-                  onChange={(e) => setPersonForm({ ...personForm, cpf: formatCPF(e.target.value) })}
-                  required
-                  className="text-base sm:text-sm h-11 rounded-xl"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="dp-phone" className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                <Phone className="size-4 text-muted-foreground" />
-                WhatsApp / Telefone de Contato
-              </Label>
-              <Input
-                id="dp-phone"
-                placeholder="(67) 99999-9999"
-                maxLength={15}
-                value={personForm.phone}
-                onChange={(e) => setPersonForm({ ...personForm, phone: formatPhone(e.target.value) })}
-                required
-                className="text-base sm:text-sm h-11 rounded-xl"
-              />
-            </div>
-
-            <DialogFooter className="gap-3 pt-4 border-t border-border">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  setOpenTriageAfterPerson(false);
-                  setPersonDialogOpen(false);
-                }}
-                className="h-11 text-sm px-6 font-semibold rounded-xl"
-              >
-                Cancelar
-              </Button>
-              <Button type="submit" className="h-11 text-sm px-7 font-semibold rounded-xl shadow-md">
-                Cadastrar Participante
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+        campaignName={activeCampaign.name}
+        onSave={handleSavePersonModal}
+      />
 
       {/* ============================================================== */}
       {/* MODAL 4: HISTÓRICO DO PARTICIPANTE                             */}

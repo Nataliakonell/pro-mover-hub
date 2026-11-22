@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useState, useMemo, useEffect, type FormEvent } from "react";
+import { useState, useMemo, useEffect, useCallback, type FormEvent } from "react";
 import {
   ShieldCheck,
   ShieldAlert,
@@ -41,6 +41,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
+import { AdminParticipantModal } from "@/components/admin-participant-modal";
+import { DebouncedSearchInput } from "@/components/debounced-search-input";
 import {
   Dialog,
   DialogContent,
@@ -374,34 +376,8 @@ function AdministradorPage() {
   const [isAddParticipantOpen, setIsAddParticipantOpen] = useState(false);
   const [editingParticipant, setEditingParticipant] = useState<Participant | null>(null);
 
-  const [participantForm, setParticipantForm] = useState({
-    name: "",
-    birthDate: "",
-    cpf: "",
-    phone: "",
-    eventId: "",
-  });
-
-  const resetParticipantForm = () => {
-    setParticipantForm({
-      name: "",
-      birthDate: "",
-      cpf: "",
-      phone: "",
-      eventId: "",
-    });
-    setEditingParticipant(null);
-  };
-
   const handleOpenEditParticipant = (p: Participant) => {
     setEditingParticipant(p);
-    setParticipantForm({
-      name: p.name,
-      birthDate: p.birthDate,
-      cpf: p.cpf,
-      phone: p.phone,
-      eventId: p.eventId || "",
-    });
     setIsAddParticipantOpen(true);
   };
 
@@ -416,27 +392,29 @@ function AdministradorPage() {
     }
   };
 
-  const handleSaveParticipant = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!participantForm.name.trim() || !participantForm.birthDate) return;
-
+  const handleSaveParticipantModal = useCallback(async (data: {
+    name: string;
+    birthDate: string;
+    cpf: string;
+    phone: string;
+    eventId: string;
+  }) => {
     try {
       if (editingParticipant) {
         await updateParticipant(editingParticipant.id, {
-          name: participantForm.name.trim(),
-          birthDate: participantForm.birthDate,
-          cpf: participantForm.cpf,
-          phone: participantForm.phone,
-          eventId: participantForm.eventId || null,
+          name: data.name,
+          birthDate: data.birthDate,
+          cpf: data.cpf,
+          phone: data.phone,
+          eventId: data.eventId || null,
         });
-        showToast(`Participante "${participantForm.name}" atualizado com sucesso!`);
+        showToast(`Participante "${data.name}" atualizado com sucesso!`);
       }
-      setIsAddParticipantOpen(false);
-      resetParticipantForm();
     } catch (err: any) {
       showToast(`Erro ao salvar participante: ${err.message}`);
+      throw err;
     }
-  };
+  }, [editingParticipant, updateParticipant]);
 
   const filteredParticipants = useMemo(() => {
     return participants.filter((part) => {
@@ -1362,17 +1340,14 @@ function AdministradorPage() {
       {/* ========================================================= */}
       {activeTab === "participantes" && (
         <div className="space-y-5">
-          {/* Filtros de Participantes */}
+          {/* Filtros de Participantes com Debounce */}
           <div className="flex flex-col sm:flex-row gap-2.5 sm:gap-3">
-            <div className="relative flex-1">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
-              <Input
-                placeholder="Buscar por nome, CPF ou WhatsApp..."
-                value={participantSearch}
-                onChange={(e) => setParticipantSearch(e.target.value)}
-                className="pl-9 h-11 sm:h-9 text-sm bg-card"
-              />
-            </div>
+            <DebouncedSearchInput
+              placeholder="Buscar por nome, CPF ou WhatsApp..."
+              value={participantSearch}
+              onChange={setParticipantSearch}
+              className="flex-1"
+            />
             <div className="flex items-center gap-2">
               <select
                 value={ageGroupFilter}
@@ -1445,7 +1420,7 @@ function AdministradorPage() {
                         className="size-8 text-muted-foreground hover:text-foreground"
                         title="Editar participante"
                       >
-                        <Edit className="size-4" />
+                        <Edit3 className="size-4" />
                       </Button>
                       <Button
                         variant="ghost"
@@ -2063,114 +2038,15 @@ function AdministradorPage() {
       </Dialog>
 
       {/* ========================================================= */}
-      {/* MODAL: EDITAR / NOVO PARTICIPANTE */}
+      {/* MODAL: EDITAR / NOVO PARTICIPANTE (Isolado para performance) */}
       {/* ========================================================= */}
-      <Dialog open={isAddParticipantOpen} onOpenChange={(open) => {
-        setIsAddParticipantOpen(open);
-        if (!open) resetParticipantForm();
-      }}>
-        <DialogContent className="sm:max-w-lg">
-          <div className="flex items-center justify-between px-6 py-4 border-b border-border shrink-0">
-            <div className="flex items-center gap-2.5">
-              <div className="h-8 w-8 rounded-lg flex items-center justify-center shrink-0 bg-blue-50 text-blue-700 dark:bg-blue-950 dark:text-blue-300">
-                <Users className="h-4 w-4" />
-              </div>
-              <div>
-                <DialogTitle>{editingParticipant ? "Editar Participante" : "Cadastrar Participante"}</DialogTitle>
-                <DialogDescription>
-                  {editingParticipant ? "Atualize os dados cadastrais do participante no PostgreSQL." : "Insira os dados do participante."}
-                </DialogDescription>
-              </div>
-            </div>
-          </div>
-
-          <form onSubmit={handleSaveParticipant} className="flex flex-col flex-1 overflow-hidden">
-            <div className="flex-1 overflow-y-auto p-6 space-y-4">
-              <div>
-                <Label className="block text-sm font-medium text-foreground mb-1">Nome Completo *</Label>
-                <Input
-                  required
-                  placeholder="Ex: Maria Aparecida da Silva"
-                  value={participantForm.name}
-                  onChange={(e) => setParticipantForm({ ...participantForm, name: e.target.value })}
-                  className="h-9 text-sm"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <Label className="block text-sm font-medium text-foreground mb-1">Data de Nascimento *</Label>
-                  <Input
-                    required
-                    type="date"
-                    value={participantForm.birthDate}
-                    onChange={(e) => setParticipantForm({ ...participantForm, birthDate: e.target.value })}
-                    className="h-9 text-sm"
-                  />
-                </div>
-                <div>
-                  <Label className="block text-sm font-medium text-foreground mb-1">CPF *</Label>
-                  <Input
-                    required
-                    placeholder="000.000.000-00"
-                    value={participantForm.cpf}
-                    onChange={(e) => setParticipantForm({ ...participantForm, cpf: formatCPF(e.target.value) })}
-                    className="h-9 text-sm font-mono"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <Label className="block text-sm font-medium text-foreground mb-1">WhatsApp / Telefone *</Label>
-                  <Input
-                    required
-                    placeholder="(00) 00000-0000"
-                    value={participantForm.phone}
-                    onChange={(e) => setParticipantForm({ ...participantForm, phone: formatPhone(e.target.value) })}
-                    className="h-9 text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <Label className="block text-sm font-medium text-foreground mb-1">Campanha Vinculada</Label>
-                  <select
-                    value={participantForm.eventId}
-                    onChange={(e) => setParticipantForm({ ...participantForm, eventId: e.target.value })}
-                    className="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs"
-                  >
-                    <option value="">Sem campanha específica</option>
-                    {events.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 px-6 py-4 border-t border-border bg-muted/40 shrink-0 justify-end">
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  setIsAddParticipantOpen(false);
-                  resetParticipantForm();
-                }}
-                className="h-9 px-4 text-sm font-medium rounded-md"
-              >
-                Cancelar
-              </Button>
-              <Button
-                type="submit"
-                className="h-9 px-4 text-sm font-medium rounded-md shadow-sm"
-              >
-                {editingParticipant ? "Salvar Alterações" : "Cadastrar Participante"}
-              </Button>
-            </div>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <AdminParticipantModal
+        open={isAddParticipantOpen}
+        onOpenChange={setIsAddParticipantOpen}
+        editingParticipant={editingParticipant}
+        events={events}
+        onSave={handleSaveParticipantModal}
+      />
 
       {/* ========================================================= */}
       {/* MODAL: EDITAR / NOVO USUÁRIO MULTI-TENANT */}

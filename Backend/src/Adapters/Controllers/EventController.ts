@@ -21,21 +21,29 @@ export class EventController {
       // Para cada evento, agregamos métricas 100% dinâmicas a partir do banco de dados PostgreSQL
       const enrichedEvents = await Promise.all(
         events.map(async (ev) => {
-          const participantCount = await prisma.participant.count({
-            where: { eventId: ev.id },
-          });
-
           const triages = await prisma.triage.findMany({
             where: { eventId: ev.id },
             orderBy: { createdAt: "desc" },
           });
 
-          const alteredCount = triages.filter((t) => t.status === "Alterado" || t.status === "Atenção").length;
+          // IDs dos participantes que realizaram triagem neste evento
+          const triagedParticipantIds = triages
+            .map((t) => t.participantId)
+            .filter((id): id is string => Boolean(id));
 
-          // Faixas etárias dos participantes cadastrados no evento
+          // Participantes vinculados ao evento (ou cadastrados no evento ou que fizeram triagem nele)
           const eventParticipants = await prisma.participant.findMany({
-            where: { eventId: ev.id },
+            where: {
+              OR: [
+                { eventId: ev.id },
+                { id: { in: triagedParticipantIds } },
+              ],
+            },
           });
+
+          const participantCount = eventParticipants.length;
+
+          const alteredCount = triages.filter((t) => t.status === "Alterado" || t.status === "Atenção").length;
 
           const ageGroupsMap: Record<string, number> = {
             "18–30": 0,

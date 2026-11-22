@@ -51,7 +51,6 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         { title: "Campanhas", url: "/administrador", search: { tab: "campanhas" } },
         { title: "Participantes", url: "/administrador", search: { tab: "participantes" } },
         { title: "Usuários e Grupos", url: "/administrador", search: { tab: "usuarios" } },
-        { title: "Configurações Gerais", url: "/configuracao" },
       ],
     },
   ];
